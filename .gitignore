@@ -1,0 +1,5 @@
+A_Latest.log
+O_Latest.log
+ZigLogger
+zig-out/
+.zig-cache/
