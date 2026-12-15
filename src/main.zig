@@ -1,28 +1,20 @@
 const std = @import("std");
 const Logger = @import("logger").Logger;
 
-// Demo: a subsystem that stores a *Logger and opts into LogMixin.
-// Aliasing the mixin methods (`pub const log = Logger.LogMixin.log;` etc.)
-// puts them in this struct's namespace, so methods can write self.warn(...)
-// instead of self.logger.Log("...", .{}, .Warning). It is OPT-IN per struct —
-// nothing is forced on you, and any struct WITHOUT a `logger: *Logger` field
-// that aliases them in will fail to compile (that's the point).
-// I dont really know how to combat this limitation
+// Demo: a subsystem that stores a Logger.Handle.
+// Handles expose log/debug/warn/err as real methods , no mixin aliasing,
+// no anytype tricks, and NO end(): only the owner who called init() can
+// shut the logger down.
 pub const FakeSubsystem = struct {
-    pub const log       = Logger.LogMixin.log;
-    pub const debug     = Logger.LogMixin.debug;
-    pub const warn      = Logger.LogMixin.warn;
-    pub const err       = Logger.LogMixin.err;
-
-    logger: *Logger,
+    logger: Logger.Handle,
     hp: u32 = 100,
 
     fn takeDamage(self: *FakeSubsystem, amount: u32) !void {
         self.hp -|= amount;
         if (self.hp == 0) {
-            try self.err("Subsystem died!", .{});
+            try self.logger.err("Subsystem died!", .{});
         } else {
-            try self.warn("Subsystem took {d} damage, {d} hp left", .{ amount, self.hp });
+            try self.logger.warn("Subsystem took {d} damage, {d} hp left", .{ amount, self.hp });
         }
     }
 };
@@ -63,8 +55,8 @@ pub fn main(init: std.process.Init) !void {
 
     try O_logger.Log("Im an OverWrite Logger! there shall only be 1 me no matter how many times you execute!", .{}, .Log);
 
-    // LogMixin demo — same logger, but the subsystem calls self.warn(...) / self.err(...)
-    var sub = FakeSubsystem{ .logger = A_logger };
+    // Handle demo , the subsystem borrows a Handle; it can't end the logger
+    var sub = FakeSubsystem{ .logger = A_logger.handle() };
     try sub.takeDamage(30);
     try sub.takeDamage(30);
     try sub.takeDamage(50); // this one kills it -> Error line

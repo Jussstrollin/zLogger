@@ -11,7 +11,7 @@ const Tz = @import("tz.zig");
 /// Timestamps are local time, resolved without libc: `TZ` env var (POSIX
 /// spec or zone name), `/etc/localtime` TZif, falling back to UTC.
 ///
-/// The Logger owns a private arena allocator — every formatted string and
+/// The Logger owns a private arena allocator , every formatted string and
 /// all internal state lives and dies with it. There is exactly one cleanup
 /// path: call `end()` once to flush pending output, close the file, and
 /// free everything.
@@ -49,7 +49,7 @@ pub const Logger = struct {
     /// `ioInstance` and `env` are used for file IO, the real-time clock,
     /// and timezone resolution. `options` tunes dedup and stderr mirroring
     /// (see `LogOptions`). The returned pointer is owned by the
-    /// caller and MUST be released with `end()` — it is the only cleanup
+    /// caller and MUST be released with `end()` , it is the only cleanup
     /// path (flushes, closes the file, frees the arena and the Logger
     /// itself). Safe to call `end()` from `errdefer`.
     pub fn init(
@@ -90,12 +90,12 @@ pub const Logger = struct {
         return l;
     }
 
-    /// Queues a log line. The message is NOT written immediately — it is
+    /// Queues a log line. The message is NOT written immediately , it is
     /// held as "pending" so consecutive duplicates can be counted. The
     /// pending line is flushed when a different message arrives or when
     /// `end()` is called.
     ///
-    /// `fmt`/`args` behave exactly like `std.fmt` — comptime format string,
+    /// `fmt`/`args` behave exactly like `std.fmt` , comptime format string,
     /// tuple of arguments.
     pub fn Log(self: *Logger, comptime fmt: []const u8, args: anytype, logType: LogTypes) !void {
         if (self.ended) return error.LoggerEnded;
@@ -234,7 +234,7 @@ pub const Logger = struct {
     }
 
     /// Markers (start/end of log) always mirror when enabled, regardless
-    /// of mirror_Dedup — they are single events, not dedup candidates.
+    /// of mirror_Dedup , they are single events, not dedup candidates.
     fn writeMarker(self: *Logger, content: []const u8) !void {
         try self.writer.interface.writeAll(content);
         try self.writer.flush();
@@ -318,48 +318,39 @@ pub const Logger = struct {
         return std.mem.eql(u8, a, b);
     }
 
-    /// Level-specific logging niceties that shorten `logger.Log(fmt, args, .Level)`
-    /// to `self.log(...)` / `self.debug(...)` / `self.warn(...)` / `self.err(...)`.
+    /// Borrowed handle to a Logger , everything a consumer needs and
+    /// nothing they don't. Has NO `end()`: lifetime is owned by whoever
+    /// called `init()`. A Handle dangles after the owner's `end()` ,
+    /// don't outlive it.
     ///
-    /// Opt-in per struct — alias each method you want into the struct's
-    /// namespace. The struct MUST have a field named exactly `logger` of
-    /// type `*Logger`; `self: anytype` resolves `.logger` per-instantiation
-    /// and fails to compile if it's missing.
-    ///
-    /// (Zig removed `usingnamespace`, so per-decl aliasing is the mixin
-    /// mechanism — hence the four `pub const` lines.)
-    ///
-    /// usage does fuck up zls a bit tho, my lazy ass can work wit it tho.
-    pub const LogMixin = struct {
-        pub fn log(
-            self: anytype,
-            comptime fmt: []const u8,
-            args: anytype,
-        ) !void {
-            try self.logger.Log(fmt, args, .Log);
+    /// Being a concrete type, its methods are real methods (no `anytype`
+    /// mixin aliasing, zls stays happy): `self.logger.warn("...", .{...})`.
+    pub const Handle = struct {
+        l: *Logger,
+
+        /// Full-control log call , pick any `LogTypes` level.
+        pub fn Log(self: Handle, comptime fmt: []const u8, args: anytype, logType: LogTypes) !void {
+            try self.l.Log(fmt, args, logType);
         }
-        pub fn debug(
-            self: anytype,
-            comptime fmt: []const u8,
-            args: anytype,
-        ) !void {
-            try self.logger.Log(fmt, args, .Debug);
+        pub fn log(self: Handle, comptime fmt: []const u8, args: anytype) !void {
+            try self.l.Log(fmt, args, .Log);
         }
-        pub fn warn(
-            self: anytype,
-            comptime fmt: []const u8,
-            args: anytype,
-        ) !void {
-            try self.logger.Log(fmt, args, .Warning);
+        pub fn debug(self: Handle, comptime fmt: []const u8, args: anytype) !void {
+            try self.l.Log(fmt, args, .Debug);
         }
-        pub fn err(
-            self: anytype,
-            comptime fmt: []const u8,
-            args: anytype,
-        ) !void {
-            try self.logger.Log(fmt, args, .Error);
+        pub fn warn(self: Handle, comptime fmt: []const u8, args: anytype) !void {
+            try self.l.Log(fmt, args, .Warning);
+        }
+        pub fn err(self: Handle, comptime fmt: []const u8, args: anytype) !void {
+            try self.l.Log(fmt, args, .Error);
         }
     };
+
+    /// Borrow a Handle for sharing with subsystems. The Logger owner keeps
+    /// sole rights to `end()`.
+    pub fn handle(self: *Logger) Handle {
+        return .{ .l = self };
+    }
 
     /// Per-logger behavior toggles, passed to `init`.
     pub const LogOptions = struct {
