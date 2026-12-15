@@ -2,13 +2,17 @@ const std = @import("std");
 const Logger = @import("logger").Logger;
 
 // Demo: a subsystem that stores a *Logger and opts into LogMixin.
-// `pub const Log = Logger.LogMixin.Log;` aliases the mixin method into this
-// struct's namespace, so inside methods you can write self.Log(...) instead
-// of self.logger.Log(...). It is OPT-IN per struct — nothing is forced on
-// you, and any struct WITHOUT a `logger: *Logger` field that aliases
-// it in will fail to compile (that's the point).
+// Aliasing the mixin methods (`pub const log = Logger.LogMixin.log;` etc.)
+// puts them in this struct's namespace, so methods can write self.warn(...)
+// instead of self.logger.Log("...", .{}, .Warning). It is OPT-IN per struct —
+// nothing is forced on you, and any struct WITHOUT a `logger: *Logger` field
+// that aliases them in will fail to compile (that's the point).
+// I dont really know how to combat this limitation
 pub const FakeSubsystem = struct {
-    pub const Log = Logger.LogMixin.Log;
+    pub const log       = Logger.LogMixin.log;
+    pub const debug     = Logger.LogMixin.debug;
+    pub const warn      = Logger.LogMixin.warn;
+    pub const err       = Logger.LogMixin.err;
 
     logger: *Logger,
     hp: u32 = 100,
@@ -16,9 +20,9 @@ pub const FakeSubsystem = struct {
     fn takeDamage(self: *FakeSubsystem, amount: u32) !void {
         self.hp -|= amount;
         if (self.hp == 0) {
-            try self.Log("Subsystem died!", .{}, .Error);
+            try self.err("Subsystem died!", .{});
         } else {
-            try self.Log("Subsystem took {d} damage, {d} hp left", .{ amount, self.hp }, .Warning);
+            try self.warn("Subsystem took {d} damage, {d} hp left", .{ amount, self.hp });
         }
     }
 };
@@ -30,7 +34,8 @@ pub fn main(init: std.process.Init) !void {
         init.minimal.environ,
         std.Io.Dir.cwd(),
         "A_Latest.log",
-        .Append
+        .Append,
+        .{ .doDedup = false, .mirrorToStdErr = true },
     );
     // a logger that overwrites what was on the file
     const O_logger = try Logger.init(
@@ -38,7 +43,8 @@ pub fn main(init: std.process.Init) !void {
         init.minimal.environ,
         std.Io.Dir.cwd(),
         "O_Latest.log",
-        .Overwrite
+        .Overwrite,
+        .{},
     );
 
     errdefer A_logger.end() catch {};
@@ -57,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
 
     try O_logger.Log("Im an OverWrite Logger! there shall only be 1 me no matter how many times you execute!", .{}, .Log);
 
-    // LogMixin demo — same logger, but the subsystem calls self.Log(...)
+    // LogMixin demo — same logger, but the subsystem calls self.warn(...) / self.err(...)
     var sub = FakeSubsystem{ .logger = A_logger };
     try sub.takeDamage(30);
     try sub.takeDamage(30);

@@ -13,7 +13,7 @@ if ! command -v zlint > /dev/null; then
 fi
 
 # DONT FORGET TO CHANGE ME
-cd "$HOME/Projects/Zig/Logger/" || exit 1;
+cd "$HOME/Projects/Zig/zLogger/" || exit 1;
 
 ZigOut="./zig-out/bin/ZigLogger"
 ZigExe="./ZigLogger"

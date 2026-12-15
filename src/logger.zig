@@ -32,6 +32,8 @@ pub const Logger = struct {
     lastFormattedLogType: ?LogTypes = null,
     lastTimestamp: ?[]const u8 = null,
     accumulator: u32 = 0,
+    // === Options === //
+    options:        LogOptions,
     // === //
     pub const buf_size: usize = 20480; // 4096 * 5 // enormous cuz why not
     // === //
@@ -45,7 +47,8 @@ pub const Logger = struct {
     /// Creates a Logger writing to `fileOut` inside `workingDir`.
     ///
     /// `ioInstance` and `env` are used for file IO, the real-time clock,
-    /// and timezone resolution. The returned pointer is owned by the
+    /// and timezone resolution. `options` tunes dedup and stderr mirroring
+    /// (see `LogOptions`). The returned pointer is owned by the
     /// caller and MUST be released with `end()` — it is the only cleanup
     /// path (flushes, closes the file, frees the arena and the Logger
     /// itself). Safe to call `end()` from `errdefer`.
@@ -55,6 +58,7 @@ pub const Logger = struct {
         workingDir:     std.Io.Dir,
         fileOut:        []const u8,
         mode:           LogMode,
+        options:        LogOptions,
     ) !*Logger {
         const l = try std.heap.page_allocator.create(Logger);
         errdefer std.heap.page_allocator.destroy(l);
@@ -66,6 +70,7 @@ pub const Logger = struct {
             .ioInstance     = ioInstance,
             .env            = environment,
             .workingDir     = workingDir,
+            .options        = options,
             // SAFETY: Provided later
             .fileOut        = undefined,
             .logMode        = mode,
@@ -97,28 +102,45 @@ pub const Logger = struct {
 
         const formatContent = try self.format(fmt, args);
 
-        // fresh, set, accumulate, return
-        if (self.lastFormattedLog == null) {
-            self.lastFormattedLog = formatContent;
-            self.lastFormattedLogType = logType;
-            self.lastTimestamp = try self.captureTime();
-            self.accumulator += 1;
-            return;
+        // live mirror: every call hits stderr immediately, un-deduped
+        if (self.options.mirrorToStdErr and !self.options.mirror_DoDedup) {
+            const line = try self.format("{s} : [{s}] : {s} \n",
+                .{ logTypeToStr(logType), try self.captureTime(), formatContent });
+            try self.mirror(line);
         }
 
-        // Duplicate, accumulate return;
-        if (strCompare(self.lastFormattedLog.?, formatContent) and self.lastFormattedLogType == logType) {
-            self.accumulator += 1;
+        if (self.options.doDedup) {
+            // fresh, set, accumulate, return
+            if (self.lastFormattedLog == null) {
+                self.lastFormattedLog = formatContent;
+                self.lastFormattedLogType = logType;
+                self.lastTimestamp = try self.captureTime();
+                self.accumulator += 1;
+                return;
+            }
+
+            // Duplicate, accumulate return;
+            if (strCompare(self.lastFormattedLog.?, formatContent) and self.lastFormattedLogType == logType) {
+                self.accumulator += 1;
+                return;
+            }
+        } else {
+            const result = try std.fmt.allocPrint(self.allocator, "{s} : [{s}] : {s} \n",
+                .{ logTypeToStr(logType), try self.captureTime(), formatContent }
+            );
+            try self.write(result);
             return;
         }
 
         // unique, flush lastFormattedLog, set the new
         const result = try self.determineResultingLog();
 
-        self.lastFormattedLog = formatContent;
-        self.lastFormattedLogType = logType;
-        self.lastTimestamp = try self.captureTime();
-        self.accumulator = 1;
+        if (self.options.doDedup) {
+            self.lastFormattedLog = formatContent;
+            self.lastFormattedLogType = logType;
+            self.lastTimestamp = try self.captureTime();
+            self.accumulator = 1;
+        }
 
         try self.write(result);
     }
@@ -126,19 +148,20 @@ pub const Logger = struct {
     /// Flushes the pending message (if any), writes the end marker,
     /// closes the file, and frees all memory owned by the Logger.
     ///
-    /// After this call the Logger pointer is dangling — never use it again.
+    /// After this call the Logger pointer is dangling, NEVER use it again.
+    /// I should really prevent this somehow.
     /// Calling `end()` more than once is a no-op.
     pub fn end(self: *Logger) !void {
         if (self.ended) return;
         self.ended = true;
 
-        if (self.lastFormattedLog != null) {
+        if (self.lastFormattedLog != null and self.options.doDedup) {
             const res = try self.determineResultingLog();
             // Write
             try self.write(res);
         }
 
-        try self.write("[End of Log] \n");
+        try self.writeMarker("[End of Log] \n");
 
         try self.writer.flush();
         try self.writer.end(); // marks it done, its the end of the road for you..
@@ -183,7 +206,7 @@ pub const Logger = struct {
     fn determineResultingLog(self: *Logger) ![]const u8 {
         const time = self.lastTimestamp orelse "??:??:??";
 
-        if (self.accumulator == 1) {
+        if (self.accumulator == 1 and self.options.doDedup) {
             return try self.format("{s} : [{s}] : {s} \n",
                 .{
                     logTypeToStr(self.lastFormattedLogType.?),
@@ -206,6 +229,21 @@ pub const Logger = struct {
     fn write(self: *Logger, content: []const u8) !void {
         try self.writer.interface.writeAll(content);
         try self.writer.flush();
+        // parity mirror: only deduped/flushed lines reach stderr
+        if (self.options.mirror_DoDedup) try self.mirror(content);
+    }
+
+    /// Markers (start/end of log) always mirror when enabled, regardless
+    /// of mirror_Dedup — they are single events, not dedup candidates.
+    fn writeMarker(self: *Logger, content: []const u8) !void {
+        try self.writer.interface.writeAll(content);
+        try self.writer.flush();
+        try self.mirror(content);
+    }
+
+    fn mirror(self: *Logger, content: []const u8) !void {
+        if (!self.options.mirrorToStdErr) return;
+        try std.Io.File.stderr().writeStreamingAll(self.ioInstance, content);
     }
 
     fn format(self: *Logger, comptime fmt: []const u8, args: anytype) ![]const u8 {
@@ -264,7 +302,7 @@ pub const Logger = struct {
             }
         );
 
-        try self.write(formatted);
+        try self.writeMarker(formatted);
     }
 
     fn logTypeToStr(logType: LogTypes) []const u8 {
@@ -280,33 +318,66 @@ pub const Logger = struct {
         return std.mem.eql(u8, a, b);
     }
 
-    /// Mixin for structs that store a `logger: *Logger` field.
+    /// Level-specific logging niceties that shorten `logger.Log(fmt, args, .Level)`
+    /// to `self.log(...)` / `self.debug(...)` / `self.warn(...)` / `self.err(...)`.
     ///
-    /// Usage — alias the decl inside your struct:
-    /// ```zig
-    /// const Widget = struct {
-    ///     pub const Log = Logger.LogMixin.Log; // one line, opt-in
-    ///     logger: *Logger,
-    ///     // ...
-    /// };
-    /// // then inside methods: self.Log("hp {d}", .{hp}, .Warning);
-    /// ```
+    /// Opt-in per struct — alias each method you want into the struct's
+    /// namespace. The struct MUST have a field named exactly `logger` of
+    /// type `*Logger`; `self: anytype` resolves `.logger` per-instantiation
+    /// and fails to compile if it's missing.
     ///
-    /// `self: anytype` resolves `.logger` per-instantiation — if the struct
-    /// lacks the field, compilation fails immediately. Requires the struct to
-    /// have a field named exactly `logger` of type `*Logger`.
+    /// (Zig removed `usingnamespace`, so per-decl aliasing is the mixin
+    /// mechanism — hence the four `pub const` lines.)
     ///
-    /// (Zig 0.17 removed `usingnamespace`, so the alias is the mixin mechanism.)
-    /// 
     /// usage does fuck up zls a bit tho, my lazy ass can work wit it tho.
     pub const LogMixin = struct {
-        pub fn Log(
+        pub fn log(
             self: anytype,
             comptime fmt: []const u8,
             args: anytype,
-            logType: LogTypes,
         ) !void {
-            try self.logger.Log(fmt, args, logType);
+            try self.logger.Log(fmt, args, .Log);
         }
+        pub fn debug(
+            self: anytype,
+            comptime fmt: []const u8,
+            args: anytype,
+        ) !void {
+            try self.logger.Log(fmt, args, .Debug);
+        }
+        pub fn warn(
+            self: anytype,
+            comptime fmt: []const u8,
+            args: anytype,
+        ) !void {
+            try self.logger.Log(fmt, args, .Warning);
+        }
+        pub fn err(
+            self: anytype,
+            comptime fmt: []const u8,
+            args: anytype,
+        ) !void {
+            try self.logger.Log(fmt, args, .Error);
+        }
+    };
+
+    /// Per-logger behavior toggles, passed to `init`.
+    pub const LogOptions = struct {
+        /// Run-length dedup: consecutive identical messages (same text AND
+        /// level) are held as "pending" and collapsed into one line with a
+        /// "(n)" suffix counting the duplicates. The line keeps the
+        /// timestamp of the first occurrence and is flushed when a
+        /// different message arrives or on `end()`. `n` = duplicates BEYOND
+        /// the first, so 3 total prints `(2)`.
+        doDedup: bool = true,
+
+        /// Mirror output to stderr.
+        mirrorToStdErr: bool = false,
+
+        /// Only meaningful with `mirrorToStdErr`. true = stderr matches the
+        /// file exactly (collapsed dedup lines appear once, at flush time).
+        /// false = stderr gets a live copy of every `Log()` call as it
+        /// happens, un-deduped.
+        mirror_DoDedup: bool = false,
     };
 };
